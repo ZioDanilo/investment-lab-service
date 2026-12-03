@@ -16,4 +16,23 @@ router.get('/v2/generation-status', marketUniverseController.getMarketUniverseV2
 router.post('/v2/regenerate', requireAdminRole, marketUniverseController.regenerateMarketUniverseV2);
 router.post('/v2/portfolio/projection/binary', marketUniverseController.buildBinaryPortfolioProjectionV2);
 
+// Temporary hotfix diagnostic, using the existing administrator guard.
+const { MarketUniverseV2Service } = require('../services/marketUniverseV2Service');
+router.get('/v2/hotfix-report', requireAdminRole, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    res.json({ success: true, data: await MarketUniverseV2Service.hotfixReport() });
+  } catch (error) {
+    res.status(500).json({ success: false, error: MarketUniverseV2Service.hotfixError(error) });
+  }
+});
+router.post('/v2/hotfix-generate', requireAdminRole, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    res.status(202).json({ success: true, data: await MarketUniverseV2Service.startRegeneration({ hotfixDiagnostic: true }) });
+  } catch (error) {
+    res.status(500).json({ success: false, error: MarketUniverseV2Service.hotfixError(error) });
+  }
+});
+
 module.exports = router;
