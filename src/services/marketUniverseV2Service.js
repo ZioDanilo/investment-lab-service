@@ -340,42 +340,6 @@ class MarketUniverseV2Service {
     };
   }
 
-  static hotfixTrace = null;
-
-  static hotfixError(error) {
-    const db = error?.parent || error?.original || {};
-    const clean = value => String(value ?? '').replace(/postgres(?:ql)?:\/\/[^\s]+/gi, '[redacted]').replace(/(?:password|token|secret)\s*[:=]\s*[^\s,;]+/gi, '[redacted]').slice(0, 1000);
-    return { name: clean(error?.name), code: clean(error?.code || db.code),
-      message: db.code ? 'PostgreSQL operation failed' : clean(error?.message),
-      table: clean(db.table), column: clean(db.column), constraint: clean(db.constraint),
-      detail: db.code ? undefined : JSON.stringify(error?.details ?? null).slice(0, 6000) };
-  }
-
-  static hotfixStep(runId, stage, data = {}) {
-    const trace = this.hotfixTrace;
-    if (!trace || (trace.runId && trace.runId !== runId)) return;
-    trace.stage = stage;
-    trace.events.push({ at: new Date().toISOString(), stage, ...data });
-    if (trace.events.length > 200) trace.events.splice(1, 1);
-  }
-
-  static async hotfixReport() {
-    const { sequelize } = require('../config/database');
-    const report = { trace: this.hotfixTrace, memory: process.memoryUsage(), checks: {} };
-    const queries = {
-      database: "SELECT current_setting('server_version') AS version, current_setting('statement_timeout') AS statement_timeout, pg_database_size(current_database())::text AS bytes",
-      columns: "SELECT table_name,column_name,udt_name,is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('market_universe_run_v2','market_universe_etf_v2','monte_carlo_run_manifest') ORDER BY table_name,ordinal_position",
-      runs: "SELECT run_id,status,active,generation_progress,asset_count,generated_at FROM public.market_universe_run_v2 ORDER BY generated_at DESC LIMIT 5",
-      counts: "SELECT (SELECT count(*) FROM public.market_universe_etf_v2) AS vectors,(SELECT count(*) FROM public.monte_carlo_run_manifest) AS manifests,(SELECT count(*) FROM public.etf_model_fits) AS model_fits",
-      triggers: "SELECT event_object_table,trigger_name FROM information_schema.triggers WHERE event_object_schema='public' AND event_object_table='monte_carlo_run_manifest'"
-    };
-    for (const [key, sql] of Object.entries(queries)) {
-      try { report.checks[key] = (await sequelize.query(sql, { logging: false }))[0]; }
-      catch (error) { report.checks[key] = { error: this.hotfixError(error) }; }
-    }
-    return report;
-  }
-
   static async startRegeneration(options = {}) {
     const existing = await MarketUniverseRunV2.findOne({ where: { status: 'GENERATING' }, order: [['generatedAt','DESC']] });
     if (existing) return { accepted: true, alreadyInProgress: true, runId: existing.runId };
@@ -388,10 +352,6 @@ class MarketUniverseV2Service {
       seed, pathCount, monthCount, assetCount: 0, assetOrder: [],
       status: 'GENERATING', active: false, generationProgress: 1
     });
-    if (options.hotfixDiagnostic === true) {
-      this.hotfixTrace = { runId: run.runId, stage: 'accepted', events: [], seed, pathCount, monthCount };
-      this.hotfixStep(run.runId, 'accepted');
-    }
     setImmediate(() => this.regenerate({ ...options, seed, pathCount, monthCount, _runId: run.runId }).catch((error) => console.error('[Market Universe V2 regeneration]', error)));
     return { accepted: true, alreadyInProgress: false, version: 2, runId: run.runId };
   }
@@ -411,11 +371,8 @@ class MarketUniverseV2Service {
 
   static async regenerate({ seed = 42, pathCount = 1000, monthCount = 360, _runId = null } = {}) {
     let run = null;
-    const step = (stage, data) => this.hotfixStep(_runId, stage, data);
     try {
-      step('load-run');
       run = _runId ? await MarketUniverseRunV2.findByPk(_runId) : null;
-      step('factor-snapshot');
       const factorSnapshotRaw = await FactorMarketUniverseSnapshotService.build();
       const operationalEtfs = factorSnapshotRaw.etfs.filter((etf) =>
         etf.exposures?.length > 0 && etf.specificRisk && ['ready','review_required'].includes(String(etf.validation?.status || ''))
@@ -431,9 +388,7 @@ class MarketUniverseV2Service {
       // legacy snapshot builder validate/normalize the shared Markov/intensity config.
       // This single-ETF macro snapshot needs no ETF-pair correlations; V2 return
       // dependence is generated exclusively by the factor engine below.
-      step('macro-snapshot', { assetCount: operationalEtfs.length });
       const macroSnapshot = await this.buildMacroSnapshot([assetOrder[0]]);
-      step('runtime-import');
       let runtime = await import('investment-lab-core');
       if (typeof runtime.generateMonthlyEtfReturnsFromFactors !== 'function') {
         const factorRuntime = await import('investment-lab-core/src/factors/factor-market-universe.js').catch(() => ({}));
@@ -445,7 +400,6 @@ class MarketUniverseV2Service {
 
       // Fail before allocating or writing any ETF return vectors when the
       // factor correlation matrices or exposures are structurally invalid.
-      step('factor-preflight');
       const factorAudit = runtime.auditFactorMarketUniverse(factorSnapshot);
       console.info('[MU V2 factor preflight]', {
         valid: factorAudit.valid,
@@ -462,7 +416,6 @@ class MarketUniverseV2Service {
       }
 
       // Freeze all generation inputs BEFORE drawing any random numbers.
-      step('manifest-build');
       const generationManifest = createGenerationManifest({
         factorSnapshot, macroSnapshot, seed, pathCount, monthCount, assetOrder
       });
@@ -477,20 +430,17 @@ class MarketUniverseV2Service {
 
       // Fail closed if the V5 manifest migration is absent; never produce
       // an untraceable new simulation. The database trigger prevents mutation.
-      step('manifest-insert');
       await MonteCarloRunManifest.create({
         runId:run.runId,schemaVersion:5,
         manifestSha256:generationManifest.sha256,
         manifest:generationManifest.manifest
       });
 
-      step('allocate-vectors');
       const totalValues = Number(pathCount) * Number(monthCount);
       const returnsByIsin = new Map(assetOrder.map((isin) => [isin, new Float32Array(totalValues)]));
       const scenarios = new Uint8Array(totalValues);
       const intensities = new Float32Array(totalValues);
 
-      step('simulate');
       for (let pathId = 0; pathId < Number(pathCount); pathId += 1) {
         const random = new runtime.SeededRandom(runtime.derivePathSeed(Number(seed), pathId));
         const timeline = runtime.generateMonthlyMacroTimeline(macroSnapshot, Number(monthCount), () => random.next());
@@ -514,7 +464,6 @@ class MarketUniverseV2Service {
           }
         }
         if ((pathId + 1) % 10 === 0 || pathId + 1 === Number(pathCount)) {
-          if ((pathId + 1) % 100 === 0 || pathId + 1 === Number(pathCount)) step('simulate', { pathsCompleted: pathId + 1, memory: process.memoryUsage() });
           await run.update({ generationProgress: ((pathId + 1) / Number(pathCount)) * 95 });
         }
       }
@@ -530,7 +479,6 @@ class MarketUniverseV2Service {
       for (let index = 0; index < rows.length; index += 1) {
         const row = rows[index];
         const startedAt = performance.now();
-        step('persist-etf', { isin: row.isin, index: index + 1, bytes: row.returnsBinary.length });
         try {
           await MarketUniverseEtfV2.create(row, { validate: true });
         } catch (error) {
@@ -548,7 +496,6 @@ class MarketUniverseV2Service {
           progressPercentage: Number(progress.toFixed(2))
         });
       }
-      step('persist-macro');
       await run.update({
         scenarioBinary: Buffer.from(scenarios),
         intensityBinary: float32ToBuffer(intensities),
@@ -556,7 +503,6 @@ class MarketUniverseV2Service {
         status: 'READY'
       });
 
-      step('activate-run');
       const previous = await MarketUniverseRunV2.findOne({ where: { active: true }, order: [['generatedAt','DESC']] });
       if (previous && previous.runId !== run.runId) await previous.update({ active: false, status: 'READY' });
       await run.update({ active: true, status: 'ACTIVE', generationProgress: 100 });
@@ -564,12 +510,9 @@ class MarketUniverseV2Service {
       marketUniverseV2Cache.setRun(run);
       // Keep the previous completed run for reproducible before/after comparisons.
       // Only the newest run is active; historical run data remain immutable.
-      step('completed');
       return { success: true, version: 2, runId: run.runId, pathCount: Number(pathCount), monthCount: Number(monthCount), assetCount: rows.length, rowCount: rows.length };
     } catch (error) {
-      const failedStage = this.hotfixTrace?.stage;
-      step('failed', { failedStage, error: this.hotfixError(error) });
-      if (run) await run.update({ status: 'FAILED', active: false }).catch(cleanupError => step('failure-status-update-failed', { error: this.hotfixError(cleanupError) }));
+      if (run) await run.update({ status: 'FAILED', active: false }).catch(cleanupError => console.error('[Market Universe V2 failure status update]', cleanupError));
       throw error;
     }
   }
