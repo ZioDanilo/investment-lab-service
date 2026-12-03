@@ -1,5 +1,12 @@
 const { Sequelize, Op } = require('sequelize');
 
+// Preserve legacy SSL behavior unless explicitly configured.
+const sslEnabled = process.env.DATABASE_SSL !== 'false';
+const sslCa = process.env.DATABASE_SSL_CA?.replace(/\\n/g, '\n').trim();
+const sslOptions = sslEnabled
+  ? { require: true, rejectUnauthorized: Boolean(sslCa), ...(sslCa ? { ca: sslCa } : {}) }
+  : false;
+
 const sequelize = new Sequelize(process.env.DATABASE_URL, {
   dialect: 'postgres',
   protocol: 'postgres',
@@ -12,10 +19,7 @@ const sequelize = new Sequelize(process.env.DATABASE_URL, {
     evict: 10000
   },
   dialectOptions: {
-    ssl: {
-      require: true,
-      rejectUnauthorized: false
-    },
+    ssl: sslOptions,
     statement_timeout: 30000,
     idle_in_transaction_session_timeout: 30000
   },
@@ -172,7 +176,7 @@ const connectDB = async () => {
   try {
     initializeAssociations();
     await sequelize.authenticate();
-    console.log('PostgreSQL Connected:', process.env.DATABASE_URL.split('@')[1]);
+    console.log('PostgreSQL Connected:', new URL(process.env.DATABASE_URL).host);
 
     // Schema migrations belong to a dedicated maintenance operation, not every API boot.
     // Opt in explicitly only when performing a controlled migration.
